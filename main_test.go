@@ -48,16 +48,14 @@ func testJob(name string, args []string) int {
 	case "echo":
 		_, _ = io.Copy(os.Stdout, os.Stdin)
 	case "leave-child": // exits, and leaves a process that holds its output open
-		child := exec.Command(os.Args[0], "test-job", "sleep", "30s")
+		child := exec.Command(os.Args[0], "test-job", "sleep")
 		child.Stdout = os.Stdout
 		if err := child.Start(); err != nil {
 			return 1
 		}
-		fmt.Println("done", child.Process.Pid)
+		fmt.Println(child.Process.Pid)
 	case "sleep":
-		fmt.Println("ready")
-		d, _ := time.ParseDuration(args[0])
-		time.Sleep(d)
+		time.Sleep(30 * time.Second)
 	}
 	return 0
 }
@@ -341,12 +339,18 @@ func TestDoesNotWaitForAProcessLeftInTheBackground(t *testing.T) {
 	monitor := newFakeMonitor(t, nil)
 	begin := time.Now()
 	got := runHush(t, hushCommand(t, testJobArgs(monitor.pingURL(), "leave-child")...))
-	if pid, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(got.stdout, "done"))); err == nil {
-		if child, err := os.FindProcess(pid); err == nil {
-			_ = child.Kill()
-		}
+	took := time.Since(begin)
+
+	pid, err := strconv.Atoi(strings.TrimSpace(got.stdout))
+	if err != nil {
+		t.Fatalf("got %+v, want the number of the process left behind", got)
 	}
-	if took := time.Since(begin); took > 15*time.Second {
+	if child, err := os.FindProcess(pid); err == nil {
+		// Windows can't delete this test binary while the process runs.
+		_ = child.Kill()
+		_, _ = child.Wait()
+	}
+	if took > 15*time.Second {
 		t.Errorf("took %v", took)
 	}
 	if pings := monitor.received(); got.code != 0 || pings[len(pings)-1].signal != "/0" {

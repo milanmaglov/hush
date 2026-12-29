@@ -33,7 +33,9 @@ func startDetached(t *testing.T, cmd *exec.Cmd) {
 
 func TestPassesSignalsToTheJobAndReportsThem(t *testing.T) {
 	t.Parallel()
-	for s, code := range map[syscall.Signal]int{syscall.SIGTERM: 143, syscall.SIGINT: 130, syscall.SIGUSR1: 138} {
+	for _, s := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR1} {
+		// SIGUSR1 has another number on macOS.
+		code := 128 + int(s)
 		monitor := newFakeMonitor(t, nil)
 		cmd := hushCommand(t, "run", monitor.pingURL(), "--", "sh", "-c", "echo ready; exec sleep 30")
 		startDetached(t, cmd)
