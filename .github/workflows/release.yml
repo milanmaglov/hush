@@ -14,7 +14,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          # The newest patch: its standard library ends up in the binaries.
           go-version: stable
       - run: go test ./...
       - run: ./build.sh "${GITHUB_REF_NAME#v}"

@@ -18,16 +18,19 @@ import (
 	"time"
 )
 
-const testKey = "9c1a8a3a-1111-4222-8333-444455556666"
+const (
+	testKey = "9c1a8a3a-1111-4222-8333-444455556666"
 
-// The tests run this binary again as hush, and hush runs it as the job, so that they see
-// real processes on every system.
+	fillSize = 120_000
+)
+
 func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == "test-job" {
 		os.Exit(testJob(os.Args[2], os.Args[3:]))
 	}
 	if os.Getenv("HUSH_TEST") != "" {
-		firstWait = time.Millisecond
+		firstWait, _ = time.ParseDuration(os.Getenv("HUSH_TEST"))
+		outputDelay = 500 * time.Millisecond
 		os.Exit(hush(os.Args[1:]))
 	}
 	os.Exit(m.Run())
@@ -38,17 +41,19 @@ func testJob(name string, args []string) int {
 	case "exit":
 		code, _ := strconv.Atoi(args[0])
 		return code
-	case "print": // to stdout and stderr by turns, then exit with 3
+	case "print":
 		for i, text := range args {
 			fmt.Fprintln([]*os.File{os.Stdout, os.Stderr}[i%2], text)
 		}
 		return 3
-	case "long": // more output than hush sends
+	case "long":
 		fmt.Print(strings.Repeat("ш", maxOutput), "the end")
 	case "echo":
 		_, _ = io.Copy(os.Stdout, os.Stdin)
-	case "leave-child": // exits, and leaves a process that holds its output open
-		child := exec.Command(os.Args[0], "test-job", "sleep")
+	case "fill":
+		fmt.Print(strings.Repeat("x", fillSize))
+	case "leave-child":
+		child := exec.Command(os.Args[0], "test-job", args[0])
 		child.Stdout = os.Stdout
 		if err := child.Start(); err != nil {
 			return 1
@@ -56,13 +61,19 @@ func testJob(name string, args []string) int {
 		fmt.Println(child.Process.Pid)
 	case "sleep":
 		time.Sleep(30 * time.Second)
+	case "nap":
+		time.Sleep(time.Second)
+	case "chatter":
+		for range 600 {
+			fmt.Println("still here")
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
 	return 0
 }
 
 type ping struct{ method, signal, body string }
 
-// fakeMonitor stands in for Hush Monitor. answer gives the status of each request.
 type fakeMonitor struct {
 	*httptest.Server
 	mu    sync.Mutex
@@ -98,12 +109,10 @@ func (f *fakeMonitor) received() []ping {
 func hushCommand(t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], args...)
-	// With -race, a process waits a second before it exits, unless told not to.
-	cmd.Env = append(os.Environ(), "HUSH_TEST=1", "HUSH_PING_KEY=", "GORACE=atexit_sleep_ms=0")
+	cmd.Env = append(os.Environ(), "HUSH_TEST=1ms", "HUSH_PING_KEY=", "GORACE=atexit_sleep_ms=0")
 	return cmd
 }
 
-// testJobArgs is "run <target> -- <the job>".
 func testJobArgs(target, name string, args ...string) []string {
 	return append([]string{"run", target, "--", os.Args[0], "test-job", name}, args...)
 }
@@ -184,9 +193,35 @@ func TestSendsTheEndOfALongOutput(t *testing.T) {
 		t.Errorf("printed %d bytes, want %d", len(got.stdout), len(want))
 	}
 	body := monitor.received()[1].body
-	// "the end" is an odd number of bytes, so the cut goes through a character.
 	if want := strings.Repeat("ш", (maxOutput-len("the end"))/2) + "the end"; body != want {
 		t.Errorf("sent %d bytes starting with %q, want %d", len(body), body[:4], len(want))
+	}
+}
+
+func TestTailTakesStdoutAndStderrAtTheSameTime(t *testing.T) {
+	t.Parallel()
+	const writes = 1000
+	kept := newTail(2*writes*len("out\n") - 1)
+	var wg sync.WaitGroup
+	for _, line := range []string{"out\n", "err\n"} {
+		wg.Go(func() {
+			buffer := make([]byte, len(line))
+			for range writes {
+				copy(buffer, line)
+				_, _ = kept.Write(buffer)
+				clear(buffer)
+			}
+		})
+	}
+	wg.Wait()
+
+	lines := strings.Split(strings.TrimSuffix(string(kept.finish()), "\n"), "\n")
+	counts := map[string]int{}
+	for _, line := range lines[1:] {
+		counts[line]++
+	}
+	if len(lines) != 2*writes || counts["out"]+counts["err"] != 2*writes-1 {
+		t.Errorf("got %d lines: %v", len(lines), counts)
 	}
 }
 
@@ -336,17 +371,27 @@ func TestSaysWhenOnlyTheStartIsMissing(t *testing.T) {
 
 func TestDoesNotWaitForAProcessLeftInTheBackground(t *testing.T) {
 	t.Parallel()
+	for _, child := range []string{"sleep", "chatter"} {
+		t.Run(child, func(t *testing.T) {
+			t.Parallel()
+			leaveInTheBackground(t, child)
+		})
+	}
+}
+
+func leaveInTheBackground(t *testing.T, name string) {
+	t.Helper()
 	monitor := newFakeMonitor(t, nil)
 	begin := time.Now()
-	got := runHush(t, hushCommand(t, testJobArgs(monitor.pingURL(), "leave-child")...))
+	got := runHush(t, hushCommand(t, testJobArgs(monitor.pingURL(), "leave-child", name)...))
 	took := time.Since(begin)
 
-	pid, err := strconv.Atoi(strings.TrimSpace(got.stdout))
+	var pid int
+	_, err := fmt.Sscan(strings.ReplaceAll(got.stdout, "still here", ""), &pid)
 	if err != nil {
 		t.Fatalf("got %+v, want the number of the process left behind", got)
 	}
 	if child, err := os.FindProcess(pid); err == nil {
-		// Windows can't delete this test binary while the process runs.
 		_ = child.Kill()
 		_, _ = child.Wait()
 	}
@@ -366,7 +411,7 @@ func TestCommandLine(t *testing.T) {
 		stdout, stderr string
 	}{
 		{nil, 2, "", "Usage:"},
-		{[]string{"help"}, 0, "Usage:", ""},
+		{[]string{"help"}, 0, "hush help", ""},
 		{[]string{"run", "--help"}, 0, "Usage:", ""},
 		{[]string{"version"}, 0, "hush dev", ""},
 		{[]string{"walk"}, 2, "", `unknown command "walk"`},
@@ -404,7 +449,7 @@ func TestPingTarget(t *testing.T) {
 	t.Parallel()
 	const url = "https://api.hushmonitor.dev/api/ping/" + testKey
 	for _, target := range []string{testKey, url, url + "/", " " + testKey + "\n"} {
-		if m, err := newMonitor(target); err != nil || m.url != url {
+		if m, err := newMonitor(target); err != nil || m.url.String() != url {
 			t.Errorf("%q: got %+v, %v", target, m, err)
 		}
 	}
@@ -412,6 +457,115 @@ func TestPingTarget(t *testing.T) {
 		if _, err := newMonitor(target); err == nil {
 			t.Errorf("%q was accepted", target)
 		}
+	}
+}
+
+func TestWaitsForASlowReader(t *testing.T) {
+	t.Parallel()
+	monitor := newFakeMonitor(t, nil)
+	cmd := hushCommand(t, testJobArgs(monitor.pingURL(), "fill")...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	got, _ := io.ReadAll(stdout)
+	_ = cmd.Wait()
+	if len(got) != fillSize {
+		t.Errorf("read %d bytes, want %d", len(got), fillSize)
+	}
+	wantPings(t, monitor.received(), ping{"POST", "/start", ""}, ping{"POST", "/0", strings.Repeat("x", maxOutput)})
+}
+
+func TestKeepsStdoutAndStderrApart(t *testing.T) {
+	t.Parallel()
+	monitor := newFakeMonitor(t, nil)
+	got := runHush(t, hushCommand(t, testJobArgs(monitor.pingURL(), "print", "out", "err")...))
+	if want := (outcome{3, "out\n", "err\n"}); got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestKeepsTheQueryOfThePingURL(t *testing.T) {
+	t.Parallel()
+	addresses := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		addresses <- r.URL.String()
+	}))
+	t.Cleanup(server.Close)
+	target := "/api/ping/" + testKey
+	runHush(t, hushCommand(t, testJobArgs(server.URL+target+"?token=x#top", "exit", "3")...))
+	for _, want := range []string{target + "/start?token=x", target + "/3?token=x"} {
+		if got := <-addresses; got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestFollowsARedirectWithTheOutput(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		monitor := newFakeMonitor(t, nil)
+		old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, monitor.URL+r.URL.Path, status)
+		}))
+		t.Cleanup(old.Close)
+		got := runHush(t, hushCommand(t, testJobArgs(old.URL+"/api/ping/"+testKey, "print", "copying")...))
+		if want := (outcome{3, "copying\n", ""}); got != want {
+			t.Errorf("%d: got %+v, want %+v", status, got, want)
+		}
+		wantPings(t, monitor.received(), ping{"POST", "/start", ""}, ping{"POST", "/3", "copying\n"})
+	}
+}
+
+func TestGivesUpOnARedirectLoop(t *testing.T) {
+	t.Parallel()
+	loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, r.URL.Path, http.StatusFound)
+	}))
+	t.Cleanup(loop.Close)
+	got := runHush(t, hushCommand(t, testJobArgs(loop.URL+"/api/ping/"+testKey, "exit", "3")...))
+	if got.code != 3 || !strings.Contains(got.stderr, "it redirects too many times") {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestSaysWhenTheStartWasLate(t *testing.T) {
+	t.Parallel()
+	monitor := newFakeMonitor(t, func(_ string, number int) int {
+		if number == 1 {
+			return http.StatusServiceUnavailable
+		}
+		return http.StatusOK
+	})
+	cmd := hushCommand(t, testJobArgs(monitor.pingURL(), "nap")...)
+	cmd.Env = append(cmd.Env, "HUSH_TEST=400ms")
+	got := runHush(t, cmd)
+	if got.code != 0 || !strings.Contains(got.stderr, "late that the job started") {
+		t.Errorf("got %+v", got)
+	}
+	wantPings(t, monitor.received(), ping{"POST", "/start", ""}, ping{"POST", "/start", ""}, ping{"POST", "/0", ""})
+}
+
+func TestASignalThatEndedTheJobDoesNotStopTheReports(t *testing.T) {
+	t.Parallel()
+	signals := make(chan os.Signal, 1)
+	stopped := make(chan struct{})
+	signals <- os.Interrupt
+	go stopOnSignal(signals, func() { close(stopped) })
+	select {
+	case <-stopped:
+		t.Fatal("stopped by the signal that ended the job")
+	case <-time.After(3 * signalDelay):
+	}
+	signals <- os.Interrupt
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Error("a later signal didn't stop the reports")
 	}
 }
 

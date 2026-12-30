@@ -58,7 +58,12 @@ hush run <ping key> -- sh -c 'cd /app && ./backup.sh | gzip > backup.gz'
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/hush run <ping key> -- /opt/backup.sh
+KillMode=mixed
+SuccessExitStatus=143
 ```
+
+With the last two lines `systemctl stop` works as it does without hush: the job gets one SIGTERM
+instead of two, and a stopped job doesn't count as a failed service.
 
 **Docker and Kubernetes:** copy the file into the image. It works in images without `curl`, a
 shell or root certificates.
@@ -90,9 +95,11 @@ A PowerShell script needs `powershell -NoProfile -File C:\jobs\backup.ps1` after
 | `main.go` | reads the command line; everything after `--` belongs to the job |
 | `run.go` | the steps above |
 | `job.go` | starts the job, and turns the way it ended into an exit status |
+| `output.go` | passes the job's output on |
+| `samefile_unix.go`, `samefile_windows.go` | whether stdout and stderr go to the same place |
 | `tail.go` | keeps the end of the output |
 | `monitor.go` | sends the reports, and tries again when that can help |
-| `signals_unix.go`, `signals_windows.go` | which signals the job gets |
+| `signals.go`, `signals_unix.go`, `signals_windows.go` | which signals the job gets, and which ones stop the reports |
 
 ## What is sent
 
@@ -102,14 +109,21 @@ A PowerShell script needs `powershell -NoProfile -File C:\jobs\backup.ps1` after
 - The last 10,000 bytes of the output, stdout and stderr together. Hush Monitor shows them
   and quotes the end in the alert. If the output can have secrets in it, use `--no-output`.
 
-A report that fails is sent up to 5 times, for about a minute.
+A report that fails is sent up to 5 times, for about a minute. If the start arrives late, the run
+time that Hush Monitor shows is too short, and hush says so on stderr.
 
 ## Limits
 
 - The job writes to a pipe, not to a terminal, so some programs drop colours and progress
   bars. With `--no-output` they keep them.
-- hush stops reading 3 seconds after the job ends. A process that the job leaves in the
-  background should write to a file of its own, or be run with `--no-output`.
+- After the job ends, hush passes on what the job wrote and waits up to 3 seconds for more. A
+  process that the job leaves in the background should write to a file of its own, or be run with
+  `--no-output`.
+- `trap '' TERM` in front of hush doesn't reach the job, and neither does any other ignored signal
+  except SIGHUP and SIGINT, so `nohup` works. Ignore it after the `--`:
+  `hush run <ping key> -- sh -c "trap '' TERM; exec /opt/backup.sh"`.
+- When hush runs in the foreground of a terminal, it takes SIGINT and SIGQUIT for Ctrl-C, which the
+  job gets from the terminal. It doesn't pass on one sent to hush alone with `kill`.
 - Output should be UTF-8. Other characters, such as those of the older Windows code pages,
   show as `�`.
 
