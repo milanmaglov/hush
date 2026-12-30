@@ -1,4 +1,3 @@
-// Command hush runs a job and tells Hush Monitor how it went.
 package main
 
 import (
@@ -7,17 +6,29 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"slices"
+	"strings"
 )
 
-// Set by build.sh.
 var version = "dev"
+
+func init() {
+	info, ok := debug.ReadBuildInfo()
+	if !ok || version != "dev" {
+		return
+	}
+	if released, found := strings.CutPrefix(info.Main.Version, "v"); found {
+		version = released
+	}
+}
 
 const usage = `hush runs a job and tells Hush Monitor how it went.
 
 Usage:
   hush run [--no-output] [<ping key or URL>] -- <command> [<argument>...]
   hush version
+  hush help
 
 Hush Monitor learns when the job started, its exit status and the end of its
 output. The job runs even when Hush Monitor can't be reached, and hush exits
@@ -32,7 +43,6 @@ For pipes, && or cd, run a shell:
   hush run <ping key> -- sh -c 'cd /app && ./backup.sh | gzip > backup.gz'
 `
 
-// What a shell exits with when it is used wrong.
 const exitUsage = 2
 
 func main() {
@@ -68,7 +78,7 @@ func hush(args []string) int {
 }
 
 type runOptions struct {
-	target   string // a ping key or URL, empty if there is none
+	target   string
 	noOutput bool
 	command  []string
 }
@@ -79,7 +89,6 @@ func parseRun(args []string) (runOptions, error) {
 	flags.SetOutput(io.Discard)
 	flags.BoolVar(&options.noOutput, "no-output", false, "")
 
-	// The job's own arguments may look like ours, so only what is before -- is parsed.
 	own := args
 	separator := slices.Index(args, "--")
 	if separator >= 0 {

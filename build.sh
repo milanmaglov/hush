@@ -1,5 +1,4 @@
 #!/bin/sh
-# Builds hush for every system into dist/, with the checksums. Usage: ./build.sh 0.1.0
 set -eu
 version=${1:?give the version, e.g. 0.1.0}
 mkdir -p dist

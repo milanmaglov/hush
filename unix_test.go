@@ -14,8 +14,6 @@ import (
 	"time"
 )
 
-// startDetached starts hush without a terminal, as cron and Docker do, and waits for its job
-// to run.
 func startDetached(t *testing.T, cmd *exec.Cmd) {
 	t.Helper()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -34,7 +32,6 @@ func startDetached(t *testing.T, cmd *exec.Cmd) {
 func TestPassesSignalsToTheJobAndReportsThem(t *testing.T) {
 	t.Parallel()
 	for _, s := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR1} {
-		// SIGUSR1 has another number on macOS.
 		code := 128 + int(s)
 		monitor := newFakeMonitor(t, nil)
 		cmd := hushCommand(t, "run", monitor.pingURL(), "--", "sh", "-c", "echo ready; exec sleep 30")
@@ -81,11 +78,63 @@ func TestASignalAfterTheJobStopsTheReports(t *testing.T) {
 	cmd := hushCommand(t, "run", monitor.pingURL(), "--", "echo", "ready")
 	startDetached(t, cmd)
 	<-reporting
+	time.Sleep(3 * signalDelay)
 	begin := time.Now()
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	_ = cmd.Wait()
 	if took := time.Since(begin); took > 5*time.Second || cmd.ProcessState.ExitCode() != 0 {
 		t.Errorf("exited with %d after %v", cmd.ProcessState.ExitCode(), took)
+	}
+}
+
+func TestABrokenPipeDoesNotStopTheReports(t *testing.T) {
+	t.Parallel()
+	reporting := make(chan struct{}, 1)
+	release := make(chan struct{})
+	monitor := newFakeMonitor(t, func(signal string, _ int) int {
+		if signal == "/0" {
+			reporting <- struct{}{}
+			<-release
+		}
+		return http.StatusOK
+	})
+	cmd := hushCommand(t, "run", monitor.pingURL(), "--", "echo", "ready")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	startDetached(t, cmd)
+	<-reporting
+	time.Sleep(3 * signalDelay)
+	_ = cmd.Process.Signal(syscall.SIGPIPE)
+	time.Sleep(3 * signalDelay)
+	close(release)
+	_ = cmd.Wait()
+	if cmd.ProcessState.ExitCode() != 0 || stderr.String() != "" {
+		t.Errorf("exited with %d and warned %q", cmd.ProcessState.ExitCode(), stderr.String())
+	}
+}
+
+func TestASignalStopsTheWaitForASlowReader(t *testing.T) {
+	t.Parallel()
+	monitor := newFakeMonitor(t, nil)
+	cmd := hushCommand(t, testJobArgs(monitor.pingURL(), "fill")...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	cmd.Stdout = write
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	write.Close()
+	time.Sleep(time.Second)
+	begin := time.Now()
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	defer time.AfterFunc(10*time.Second, func() { _ = cmd.Process.Kill() }).Stop()
+	_ = cmd.Wait()
+	if took := time.Since(begin); took > 5*time.Second {
+		t.Errorf("took %v", took)
 	}
 }
 
@@ -161,7 +210,6 @@ func TestReportsAJobWhoseOutputNobodyReads(t *testing.T) {
 	readLine(t, read)
 	read.Close()
 	_ = cmd.Wait()
-	// As in "job | head -1": the job gets SIGPIPE, unless it was started with it ignored.
 	if last := monitor.received()[1].signal; last != "/141" && last != "/5" {
 		t.Errorf("got %q", last)
 	}

@@ -6,16 +6,16 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
-// handledSignals are those that would end hush before it reported the job.
 func handledSignals() []os.Signal {
 	var handled []os.Signal
 	for _, s := range []os.Signal{
 		syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM,
-		syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGPIPE,
+		syscall.SIGUSR1, syscall.SIGUSR2,
 	} {
-		// Handling an ignored one would undo nohup, for the job too.
 		if !signal.Ignored(s) {
 			handled = append(handled, s)
 		}
@@ -23,27 +23,20 @@ func handledSignals() []os.Signal {
 	return handled
 }
 
-// forward passes on a signal that only hush got.
 func forward(process *os.Process, s os.Signal) {
-	switch s {
-	case syscall.SIGPIPE:
-		// It is about hush's own output. The job gets one too when it writes more.
+	fromKeyboard := s == syscall.SIGINT || s == syscall.SIGQUIT
+	if fromKeyboard && inForeground() {
 		return
-	case syscall.SIGINT, syscall.SIGQUIT:
-		// Ctrl-C in a terminal reaches the job as well, and many programs take a second one
-		// as "stop without cleaning up".
-		if hasTerminal() {
-			return
-		}
 	}
 	_ = process.Signal(s)
 }
 
-func hasTerminal() bool {
+func inForeground() bool {
 	terminal, err := os.Open("/dev/tty")
 	if err != nil {
 		return false
 	}
-	terminal.Close()
-	return true
+	defer terminal.Close()
+	group, err := unix.IoctlGetInt(int(terminal.Fd()), unix.TIOCGPGRP)
+	return err == nil && group == unix.Getpgrp()
 }
